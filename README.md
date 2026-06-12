@@ -33,9 +33,15 @@ As a Claude Code skill:
 git clone https://github.com/lrsaturnino/ralph-wiggum-loop ~/.claude/skills/ralph-run
 ```
 
-## Requirements — backend wrappers (not included)
+## Backend wrappers (not included)
 
-The script does not call model CLIs directly. It invokes per-backend wrapper scripts that you must provide, resolved relative to the skill's location at `~/.claude/bin/`:
+The runner never calls a model CLI directly. Every model invocation — implementer and helper alike — goes through a per-backend wrapper script. The wrappers are not part of this repo on purpose: they are thin, environment-specific adapters where auth method, model ids, subscriptions, and CLI flags differ per machine, while the loop logic in `ralph-run.sh` stays vendor-neutral. You write a wrapper once for each backend you use; the loop never needs to know which vendor CLI sits behind a backend name.
+
+A wrapper's whole job is: take a prompt file, run one non-interactive **agentic** model session in the current working directory, leave the model's final response in an output file, and exit with a meaningful code.
+
+### Where they live
+
+Paths are resolved relative to the skill's install location: the script climbs three directories up from `scripts/` and looks in `bin/`. Installed at `~/.claude/skills/ralph-run`, that means:
 
 ```
 ~/.claude/bin/run-claude
@@ -45,22 +51,65 @@ The script does not call model CLIs directly. It invokes per-backend wrapper scr
 ~/.claude/bin/run-oss-local
 ```
 
-Only the wrappers for the backends you actually pass via `--backend` / `--helper-backend` need to exist.
+Only the wrappers for backends you actually pass via `--backend` / `--helper-backend` need to exist. The runner checks they are executable at startup and exits with a clear error otherwise.
 
-The wrapper contract:
+### Input — how the runner invokes a wrapper
+
+For every model call the runner executes, with the working directory set to the target repo (`--cwd`):
 
 ```
 run-<backend> <prompt-file> <output-file> --tier <heavy|lite|tiny>
 ```
 
-- Invoked with the working directory set to the target repo (`--cwd`).
-- Must run the model **agentically** (able to read and edit files in the working directory) with the contents of `<prompt-file>` as the prompt — e.g. `claude -p` with permissions skipped, `codex exec`, `gemini -p` in yolo mode.
-- Must write the model's final output to `<output-file>` and exit 0 on success. Exit code 0 with an empty output file is treated as a failure.
+| Input | Meaning |
+|---|---|
+| working directory | the target repo; the model's file edits happen here |
+| `<prompt-file>` | absolute path to the prompt (`prompt.md` for the implementer, `review_prompt.md` for the helper); read-only, constant across iterations |
+| `<output-file>` | absolute path the wrapper must write the model's final response to (`iter-NNN.impl.out` / `iter-NNN.helper.out` in the run's log dir) |
+| `--tier` | abstract size class; the wrapper maps it to a concrete model id |
+| environment | inherited from the runner; reference wrappers also source `~/.claude/models.env` for model ids |
 
-Optional integrations, skipped gracefully when absent:
+The runner wraps each call in GNU `timeout` when `--wrapper-timeout` is active, so a hung wrapper receives SIGTERM and surfaces as exit 124.
 
-- `~/.claude/models.env` — sourced if present to resolve canonical model names (variables like `CLAUDE_HEAVY_MODEL`, `GPT_TINY_MODEL`) for run logs.
-- `~/.claude/skills/notify/scripts/send.py` — a Telegram notifier invoked on completion when `--notify telegram` is passed.
+### Output — what the runner expects back
+
+| Channel | Contract |
+|---|---|
+| `<output-file>` | the model's final response text. Must be non-empty on success — exit 0 with a 0-byte output file is treated as a failure |
+| exit code | 0 = success, non-zero = failure. Pass the underlying CLI's exit code through; don't mask it. Reference wrappers use 2 for usage/config errors and 127 for a missing CLI; 124 is reserved for the runner's timeout |
+| stderr | leave it alone. Diagnostics (rate limits, auth failures, HTTP errors) must flow to the caller so they land in the runner's logs and are debuggable |
+| side effects | all real work — the implementer's code edits, the helper's `.ralph/LAST_RUN.md` and `.ralph/COMPLETION.yaml` writes — happens through the model's own file tools inside the session, not through the wrapper |
+
+On failure (non-zero exit or empty output) the runner retries the call up to `--wrapper-attempts` times with a 5-second backoff, and counts consecutive fully-failed calls toward `--max-wrapper-failures`.
+
+This contract implies two hard requirements for whatever CLI the wrapper drives:
+
+1. **Fully unattended** — no confirmation prompts, no pagers, no first-run trust dialogs. Permission/sandbox bypass flags must be set by the wrapper.
+2. **Agentic** — the model must have file read/write and shell tools operating on the working directory. A chat-only invocation can't implement anything, and a helper without a write tool can't leave the review the next iteration depends on.
+
+### Tier resolution and models.env
+
+The reference wrappers source `~/.claude/models.env`, a file of conditional assignments (`VAR="${VAR:-default}"`) so anything already in the environment wins. Tier resolution ladder, highest first: `--tier` flag, then a backend-specific env override (`CLAUDE_TIER`, `GPT_TIER`, `GEMINI_TIER`, `OSS_TIER`, `OSS_LOCAL_TIER`), then `DEFAULT_TIER`, then `heavy`.
+
+The resolved tier selects a model id from a variable named `<BACKEND>_<TIER>_MODEL` — backend uppercased, dashes to underscores: `CLAUDE_HEAVY_MODEL`, `GPT_TINY_MODEL`, `GEMINI_LITE_MODEL`, `OSS_HEAVY_MODEL`, `OSS_LOCAL_TINY_MODEL`, and so on. Wrappers fail loudly if the selected variable is unset rather than silently substituting a default. The runner itself reads the same variables (when `models.env` exists) only to log which concrete model each role resolved to.
+
+### What each reference wrapper does
+
+These are descriptions of the private reference implementations — enough to rebuild equivalents for your own environment.
+
+**run-claude** — drives the `claude` CLI in print mode (`-p`) with `--dangerously-skip-permissions`, the tier's model pinned via `--model`, optional per-tier reasoning effort (`CLAUDE_<TIER>_EFFORT`, default `max`), and `--output-format text` with stdout redirected to the output file. It unsets `ANTHROPIC_API_KEY` (and `CLAUDECODE`) before invoking so the CLI authenticates through its own OAuth session — an inherited key from a parent Claude Code session would otherwise override OAuth and fail when stale.
+
+**run-gpt** — drives `codex exec` with `--dangerously-bypass-approvals-and-sandbox` (the single official flag for fully unattended runs — combining `--sandbox` with `--full-auto` silently clamps back to workspace-write) and `--skip-git-repo-check`. Reasoning effort is set via a config override (`GPT_REASONING_EFFORT`, default `xhigh`). The prompt is fed on stdin; codex writes the response to the output file itself via `-o`, so the wrapper discards stdout (progress chatter).
+
+**run-gemini** — drives the `gemini` CLI with `--approval-mode=yolo` and `--skip-trust`, `--output-format text`, stdout redirected to the output file. Because gemini restricts file reads to the working directory by default, the wrapper extends the workspace allowlist to `$HOME` via `--include-directories` (overridable with `GEMINI_INCLUDE_DIRS`) so prompts referencing paths outside the repo still work.
+
+**run-oss** — the most involved wrapper: drives open-weight models through [pi (pi-coding-agent)](https://github.com/badlogic/pi-mono), which supplies the agentic tool set (`read,bash,edit,write,grep,find,ls` by default, narrowable via `--tools` or `PI_TOOLS`). Two small registries map a canonical model id to its provider family and OpenRouter slug, and the family to its first-party endpoint, auth env var, and API dialect. Routing: the official first-party API when its key is present, else OpenRouter (with a stderr warning); `OSS_FORCE_OPENROUTER=1` forces OpenRouter. On an official-route runtime failure it makes exactly one sequential fall-through attempt via OpenRouter (`OSS_SOFT_FALLBACK`, default on) — a single extra attempt, not a retry loop. It runs pi in JSONL streaming mode rather than plain text for two reasons: reasoning models that work exclusively through tool calls emit no content tokens (text mode would leave the output file empty despite real work), and pi swallows provider errors by exiting 0 — the wrapper inspects the stream's final `stopReason` and forces a non-zero exit when the session errored without landing any write/edit tool call, while keeping success if file writes happened before the error (the work is already on disk).
+
+**run-oss-local** — a deliberately minimal sibling of run-oss: pi pointed at a local Ollama daemon (`http://localhost:11434/v1`), with **no cloud fallback by design** — if the local route fails, it fails. Before invoking, it preflights that the daemon responds and that the requested model tag is actually present, failing fast with a clear message instead of a mid-stream HTTP error. Ollama ignores auth headers, but pi refuses to dispatch with an empty API key, so the wrapper exports a placeholder. Same JSONL error detection as run-oss.
+
+## Optional integration
+
+`~/.claude/skills/notify/scripts/send.py` — a Telegram notifier invoked on completion when `--notify telegram` is passed. Skipped gracefully when absent. Not included in this repo; any script that takes a message string as its first argument can stand in.
 
 ## Usage
 
