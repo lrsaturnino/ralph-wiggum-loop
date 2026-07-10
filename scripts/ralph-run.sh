@@ -7,15 +7,23 @@
 #
 # Options (defaults in parens):
 #   --backend             claude|gpt|gemini|oss|oss-local   (gpt)
-#   --tier                heavy|lite|tiny     (tiny)
+#   --tier                1|2|3|4|5           (3)   1=strongest .. 5=smallest
 #   --cwd PATH            target repo dir     ($(pwd))
 #   --max-iterations N                        (20)
 #   --iter-delay SEC                          sleep between iters; absorbs provider rate-limit / connection-pool hiccups (10)
 #   --max-wrapper-failures N                  abort loop after N consecutive wrapper failures (rc!=0 OR empty output); 0 = disabled (3)
 #   --wrapper-attempts N                      max attempts per wrapper call within one iter (1st try + retries); 5s backoff between (3)
 #   --wrapper-timeout SEC                     per-attempt timeout for wrappers (SIGTERM then rc=124); 0 = disabled; requires `timeout` or `gtimeout` (2400)
+#   NOTE: whenever the implementer OR helper runs --tier 1 (ANY backend),
+#         --wrapper-timeout and --max-wrapper-failures each auto-default to 0
+#         (disabled) UNLESS set explicitly — every backend's tier 1 is a
+#         top-end reasoner at max/xhigh effort (fable / gpt-5.6-sol /
+#         gemini-pro / fugu-ultra) that routinely runs past the 2400s timeout
+#         on hard tasks, so the per-attempt timeout would repeatedly SIGTERM
+#         real progress (rc=124) and thrash the loop into a false abort.
+#         Tiers 2-5 keep it.
 #   --helper-backend      claude|gpt|gemini|oss|oss-local   (defaults to --backend)
-#   --helper-tier         heavy|lite|tiny     (defaults to --tier)
+#   --helper-tier         1|2|3|4|5           (defaults to --tier)
 #   --completion-cmd SHELL                    shell cmd run in $CWD each iter as the oracle; rc=0 stops loop. Its stdout+stderr are captured to $CWD/.ralph/_LAST_TEST_RAW.log and fed to the helper for review (helper synthesizes into $CWD/.ralph/LAST_RUN.md). Suppresses the helper-as-judge protocol footer. Absent: promise-mode (helper signals completion via $CWD/.ralph/COMPLETION.yaml).
 #   --completion-cmd-advisory SHELL           shell cmd run in $CWD each iter as ADVISORY oracle; rc=0 does NOT stop the loop on its own — helper still runs and is the judge (writes $CWD/.ralph/COMPLETION.yaml with `status: done` only when tests pass AND no quality/regression issues remain). Mutually exclusive with --completion-cmd.
 #   --between-iters-cmd SHELL                 shell cmd run in $CWD after each model call, before completion check. Failures logged, not fatal.
@@ -41,18 +49,17 @@ if [ -f "$CLAUDE_ROOT/models.env" ]; then
 fi
 
 # Resolve the canonical model name for a (backend, tier) pair by reading the
-# matching env var (e.g. CLAUDE_HEAVY_MODEL, OSS_TINY_MODEL). Returns the
+# matching env var (e.g. CLAUDE_TIER1_MODEL, OSS_TIER3_MODEL). Returns the
 # value, or "<unset:$VAR>" if the env var is missing — telling rather than
 # silently logging an empty value.
 resolve_model() {
-  local backend="$1" tier="$2" upper_tier var
-  upper_tier=$(printf '%s' "$tier" | tr '[:lower:]' '[:upper:]')
+  local backend="$1" tier="$2" var
   case "$backend" in
-    claude)    var="CLAUDE_${upper_tier}_MODEL" ;;
-    gpt)       var="GPT_${upper_tier}_MODEL" ;;
-    gemini)    var="GEMINI_${upper_tier}_MODEL" ;;
-    oss)       var="OSS_${upper_tier}_MODEL" ;;
-    oss-local) var="OSS_LOCAL_${upper_tier}_MODEL" ;;
+    claude)    var="CLAUDE_TIER${tier}_MODEL" ;;
+    gpt)       var="GPT_TIER${tier}_MODEL" ;;
+    gemini)    var="GEMINI_TIER${tier}_MODEL" ;;
+    oss)       var="OSS_TIER${tier}_MODEL" ;;
+    oss-local) var="OSS_LOCAL_TIER${tier}_MODEL" ;;
     *)         printf '<unknown-backend:%s>' "$backend"; return 1 ;;
   esac
   printf '%s' "${!var:-<unset:$var>}"
@@ -62,15 +69,17 @@ resolve_model() {
 ORIG_ARGS=("$@")
 
 BACKEND="gpt"
-TIER="tiny"
+TIER="3"
 HELPER_BACKEND=""
 HELPER_TIER=""
 CWD=""
 MAX_ITER=20
 ITER_DELAY=10
 MAX_WRAPPER_FAILURES=3
+MAX_WRAPPER_FAILURES_SET=0   # 1 once the operator passes --max-wrapper-failures
 WRAPPER_ATTEMPTS=3
 WRAPPER_TIMEOUT=2400
+WRAPPER_TIMEOUT_SET=0        # 1 once the operator passes --wrapper-timeout
 TIMEOUT_CMD=""
 LOG_DIR=""
 NOTIFY="none"
@@ -83,7 +92,9 @@ BETWEEN_ITERS_CMD=""
 POSITIONAL=()
 
 print_help() {
-  sed -n '2,28p' "$0"
+  # Print the whole header comment block (line 2 up to the first non-comment
+  # line) so the option list can't go stale when the header grows.
+  sed -n '2,/^[^#]/p' "$0" | sed '$d'
 }
 
 while [ $# -gt 0 ]; do
@@ -95,9 +106,9 @@ while [ $# -gt 0 ]; do
     --cwd)                 CWD="$2"; shift 2 ;;
     --max-iterations)      MAX_ITER="$2"; shift 2 ;;
     --iter-delay)          ITER_DELAY="$2"; shift 2 ;;
-    --max-wrapper-failures) MAX_WRAPPER_FAILURES="$2"; shift 2 ;;
+    --max-wrapper-failures) MAX_WRAPPER_FAILURES="$2"; MAX_WRAPPER_FAILURES_SET=1; shift 2 ;;
     --wrapper-attempts)    WRAPPER_ATTEMPTS="$2"; shift 2 ;;
-    --wrapper-timeout)     WRAPPER_TIMEOUT="$2"; shift 2 ;;
+    --wrapper-timeout)     WRAPPER_TIMEOUT="$2"; WRAPPER_TIMEOUT_SET=1; shift 2 ;;
     --completion-promise)  echo "error: --completion-promise is removed; promise mode now uses .ralph/COMPLETION.yaml (helper writes status: done). See SKILL.md." >&2; exit 2 ;;
     --log-dir)             LOG_DIR="$2"; shift 2 ;;
     --notify)              NOTIFY="$2"; shift 2 ;;
@@ -108,6 +119,12 @@ while [ $# -gt 0 ]; do
     --between-iters-cmd)   BETWEEN_ITERS_CMD="$2"; shift 2 ;;
     -h|--help)             print_help; exit 0 ;;
     --)                    shift; while [ $# -gt 0 ]; do POSITIONAL+=("$1"); shift; done ;;
+    -*)
+      # A detached loop that silently ignores a typo'd flag runs for up to
+      # --max-iterations of paid model calls at the DEFAULT value of the
+      # misspelled knob, with the stray flag text leaking into every prompt.
+      echo "error: unknown option '$1' (see --help; use -- before a task that starts with '-')" >&2
+      exit 2 ;;
     *)                     POSITIONAL+=("$1"); shift ;;
   esac
 done
@@ -120,10 +137,13 @@ case "$BACKEND" in
     exit 2 ;;
 esac
 
-# Validate tier
+# Validate tier (accept the spelled-out "tier-N" form too)
+TIER="${TIER#tier-}"
 case "$TIER" in
-  heavy|lite|tiny) ;;
-  *) echo "error: unknown tier '$TIER' (use: heavy|lite|tiny)" >&2; exit 2 ;;
+  [1-5]) ;;
+  heavy|lite|tiny)
+    echo "error: tier '$TIER' was renamed — tiers are now 1..5 (heavy→1, lite→2, tiny→3)" >&2; exit 2 ;;
+  *) echo "error: unknown tier '$TIER' (use: 1|2|3|4|5)" >&2; exit 2 ;;
 esac
 
 # Helper defaults to same backend/tier as implementer. Validate overrides if set.
@@ -133,9 +153,12 @@ case "$HELPER_BACKEND" in
   claude|gpt|gemini|oss|oss-local) ;;
   *) echo "error: unknown --helper-backend '$HELPER_BACKEND' (use: claude|gpt|gemini|oss|oss-local)" >&2; exit 2 ;;
 esac
+HELPER_TIER="${HELPER_TIER#tier-}"
 case "$HELPER_TIER" in
-  heavy|lite|tiny) ;;
-  *) echo "error: unknown --helper-tier '$HELPER_TIER' (use: heavy|lite|tiny)" >&2; exit 2 ;;
+  [1-5]) ;;
+  heavy|lite|tiny)
+    echo "error: --helper-tier '$HELPER_TIER' was renamed — tiers are now 1..5 (heavy→1, lite→2, tiny→3)" >&2; exit 2 ;;
+  *) echo "error: unknown --helper-tier '$HELPER_TIER' (use: 1|2|3|4|5)" >&2; exit 2 ;;
 esac
 
 # Validate max-iterations
@@ -148,6 +171,26 @@ fi
 if ! [[ "$ITER_DELAY" =~ ^[0-9]+$ ]]; then
   echo "error: --iter-delay must be a non-negative integer (got: '$ITER_DELAY')" >&2
   exit 2
+fi
+
+# Auto-relax the resilience knobs whenever a tier-1 reasoner is in the loop.
+# Every backend's tier 1 is a top-end reasoner at max/xhigh effort
+# (fable / gpt-5.6-sol / gemini-3.1-pro / fugu-ultra / gemma4:31b), and these
+# legitimately run past the default per-attempt timeout on hard tasks — measured
+# ~55min for a fugu-ultra impl pass, well over the 2400s default. Repeated rc=124
+# timeouts would otherwise accumulate into a false --max-wrapper-failures abort
+# while the model is still making real progress. When the operator has NOT set
+# these flags explicitly, disable both if EITHER role is tier 1: the timeout is a
+# global per-attempt knob applied to both implementer and helper calls, and both
+# feed the same CONSEC_FAILS counter, so a tier-1 helper thrashes just like a
+# tier-1 implementer. Tiers 2-5 keep the safety net (they finish fast).
+# (single-shot run-* wrappers own no retries; this loop owns resilience.)
+# Runs before the validation + timeout-binary probe below so WRAPPER_TIMEOUT=0
+# cleanly skips them. Re-derived identically on --detach re-exec (keys off argv).
+WRAPPER_AUTORELAX=0
+if [ "$TIER" = "1" ] || [ "$HELPER_TIER" = "1" ]; then
+  if [ "$WRAPPER_TIMEOUT_SET" -eq 0 ]; then WRAPPER_TIMEOUT=0; WRAPPER_AUTORELAX=1; fi
+  if [ "$MAX_WRAPPER_FAILURES_SET" -eq 0 ]; then MAX_WRAPPER_FAILURES=0; WRAPPER_AUTORELAX=1; fi
 fi
 
 # Validate max-wrapper-failures (non-negative integer; 0 = disabled)
@@ -301,6 +344,18 @@ fi
 mkdir -p "$LOG_DIR"
 LOG_DIR="$(cd "$LOG_DIR" && pwd)"
 
+# Validate the task source BEFORE the detach fork below — otherwise a doomed
+# run reports a successful detach (rc=0, pid printed) and dies instantly in
+# the background where nobody sees the error.
+if [ -n "$PROMPT_FILE" ] && [ ! -f "$PROMPT_FILE" ]; then
+  echo "error: prompt file not found: $PROMPT_FILE" >&2
+  exit 2
+fi
+if [ -z "$PROMPT_FILE" ] && [ "${#POSITIONAL[@]}" -eq 0 ]; then
+  echo "error: no task provided. Pass as positional arg or via --prompt-file PATH." >&2
+  exit 2
+fi
+
 # --- detach: re-exec in background ---
 if [ "$DETACH" = "1" ]; then
   FILTERED=()
@@ -345,7 +400,13 @@ fi
 
 # Use grep (C-speed) instead of ${var//pat/} — macOS bash 3.2 has catastrophic
 # O(n²) behavior on large-string pattern substitution, which hangs on 20KB+ prompts.
-if ! printf '%s' "$PROMPT_BODY" | grep -q '[^[:space:]]'; then
+# Feed grep via a here-string rather than `printf '%s' ... | grep`: under
+# `set -o pipefail`, a body larger than the ~64KB pipe buffer lets `grep -q` match
+# and close the pipe before printf finishes writing, so printf dies with SIGPIPE and
+# pipefail reports the whole pipeline as failed — a false "empty" verdict that blocks
+# any prompt file over ~64KB (deterministic under the bash 3.2 this script runs on).
+# A here-string has no upstream pipe command for pipefail to catch.
+if ! grep -q '[^[:space:]]' <<<"$PROMPT_BODY"; then
   echo "error: prompt body is empty after trimming." >&2
   exit 2
 fi
@@ -659,6 +720,9 @@ log "  iter_delay:        ${ITER_DELAY}s"
 log "  max_wrapper_fails: $MAX_WRAPPER_FAILURES (0 = disabled)"
 log "  wrapper_attempts:  $WRAPPER_ATTEMPTS (retries within one iter; 5s backoff)"
 log "  wrapper_timeout:   ${WRAPPER_TIMEOUT}s (0 = disabled${TIMEOUT_CMD:+; using $TIMEOUT_CMD})"
+if [ "$WRAPPER_AUTORELAX" -eq 1 ]; then
+  log "  (auto-relaxed wrapper_timeout/max_wrapper_fails: tier 1 in loop; pass --wrapper-timeout/--max-wrapper-failures to override)"
+fi
 case "$COMPLETION_MODE" in
   none)
     log "  completion-mode:   none — promise (helper is sole judge via .ralph/COMPLETION.yaml)" ;;
@@ -765,6 +829,16 @@ run_wrapper_attempts() {
       reason="rc=0 but output is 0 bytes"
     fi
     log "iter $iter: $role attempt $attempt/$WRAPPER_ATTEMPTS FAILED ($reason, ${dur}s)"
+    # The run-* wrappers reserve rc=2 for usage/config errors (bad tier, bad
+    # args, unset model var) and the shell returns rc=127 for a missing
+    # wrapper/CLI binary. Both are deterministic — retrying cannot change the
+    # outcome, and a tier-1 auto-relaxed loop would otherwise ride them to a
+    # false "hit max iterations" while spending nothing but wall-clock.
+    if [ "$rc" -eq 2 ] || [ "$rc" -eq 127 ]; then
+      log "iter $iter: $role FATAL non-retryable wrapper error (rc=$rc) — aborting run; fix the invocation/config and relaunch"
+      notify "ralph-run (impl=$BACKEND/$TIER helper=$HELPER_BACKEND/$HELPER_TIER): FATAL $role wrapper config error rc=$rc at iter $iter · $CWD"
+      exit 2
+    fi
     if [ "$attempt" -lt "$WRAPPER_ATTEMPTS" ]; then
       log "iter $iter: $role retrying in 5s..."
       sleep 5

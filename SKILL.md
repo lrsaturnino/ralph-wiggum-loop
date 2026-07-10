@@ -2,7 +2,7 @@
 name: ralph-run
 description: >
   Run a Ralph Wiggum-style iterative AI loop headless across any registered agentic model
-  provider (Claude, GPT/Codex, Gemini, OSS via OpenRouter). Two-model architecture: an
+  provider (Claude, GPT/Codex, Gemini, OSS via pi — first-party APIs with OpenRouter fallback). Two-model architecture: an
   IMPLEMENTER writes code each iter; a HELPER (reviewer) reads the implementation + any
   test output and writes a curated review to .ralph/LAST_RUN.md that guides the next
   iteration's implementer. In promise-mode the helper is also the judge of completion (signals via .ralph/COMPLETION.yaml).
@@ -10,8 +10,8 @@ description: >
   filesystem + git. Use when the user asks to "run ralph", "ralph headless", "ralph loop",
   "iterative loop on codex/claude/gemini", "run a task in a loop until done", "iterate
   until tests pass", "ralph-run", "headless ralph", or any request to run a model in a
-  while-loop against a specific task. Defaults to codex tiny so iteration is cheap and fast.
-argument-hint: "<task> [--backend claude|gpt|gemini|oss|oss-local] [--tier heavy|lite|tiny] [--helper-backend claude|gpt|gemini|oss|oss-local] [--helper-tier heavy|lite|tiny] [--cwd PATH] [--max-iterations N] [--iter-delay SEC] [--max-wrapper-failures N] [--completion-cmd SHELL | --completion-cmd-advisory SHELL] [--between-iters-cmd SHELL] [--log-dir PATH] [--notify telegram|none] [--detach] [--prompt-file PATH]"
+  while-loop against a specific task. Defaults to codex tier 3 so iteration is cheap and fast.
+argument-hint: "<task> [--backend claude|gpt|gemini|oss|oss-local] [--tier 1|2|3|4|5] [--helper-backend claude|gpt|gemini|oss|oss-local] [--helper-tier 1|2|3|4|5] [--cwd PATH] [--max-iterations N] [--iter-delay SEC] [--max-wrapper-failures N] [--completion-cmd SHELL | --completion-cmd-advisory SHELL] [--between-iters-cmd SHELL] [--log-dir PATH] [--notify telegram|none] [--detach] [--prompt-file PATH]"
 allowed-tools: Bash(bash *)
 ---
 
@@ -19,7 +19,7 @@ allowed-tools: Bash(bash *)
 
 Two-model headless Ralph runner. Each iter splits into two roles:
 
-- **IMPLEMENTER** (`--backend` / `--tier`) — writes code. Reads `prompt.md` (task body + STEP 0 directive pointing to the sticky note). Never judges completion.
+- **IMPLEMENTER** (`--backend` / `--tier`, default tier `3`) — writes code. Reads `prompt.md` (task body + STEP 0 directive pointing to the sticky note). Never judges completion.
 - **HELPER** (`--helper-backend` / `--helper-tier`, defaults to the implementer's) — reviews the implementation after each iter. Reads `review_prompt.md` (task embedded + review instructions + mandatory constraints). Writes a curated review to `$CWD/.ralph/LAST_RUN.md` — that review is what the next iter's implementer reads first. In promise-mode and advisory-mode the helper is the judge and writes `$CWD/.ralph/COMPLETION.yaml` with `status: done` when it decides the work is complete.
 
 Invokes `.claude/bin/run-{claude,gpt,gemini,oss}` for both roles. Loop stops when any of: (a) `--completion-cmd` rc=0 (auto-stop only), (b) helper writes `.ralph/COMPLETION.yaml` with `status: done` (promise-mode and advisory-mode), (c) `--max-iterations` hit.
@@ -47,14 +47,15 @@ This is the external-loop realization of the technique (the Huntley pattern), no
 | Flag | Default | Notes |
 |---|---|---|
 | `--backend` | `gpt` | Implementer backend. codex via `run-gpt` |
-| `--tier` | `tiny` | Implementer tier. `gpt-5.3-codex-spark` — **ChatGPT Pro only**. Without Pro, override: `GPT_TINY_MODEL=gpt-5.4-mini /ralph-run …` |
+| `--tier` | `3` | Implementer tier, `1` (strongest) … `5` (smallest). On the default backend tier 3 resolves to `gpt-5.6-luna`. Override any slot via env, e.g. `GPT_TIER3_MODEL=gpt-5.4-mini /ralph-run …`. Note: GPT tier 4 (`gpt-5.3-codex-spark`) is **ChatGPT Pro only**. |
 | `--helper-backend` | same as `--backend` | Helper backend. Choose a different provider if you want heterogeneous review (e.g., gpt implementer + claude reviewer). |
-| `--helper-tier` | same as `--tier` | Helper tier. Use a higher tier than the implementer if you want the reviewer to be smarter (helps weak implementers converge). |
+| `--helper-tier` | same as `--tier` | Helper tier. Use a stronger (lower-numbered) tier than the implementer if you want the reviewer to be smarter (helps weak implementers converge). |
 | `--max-iterations` | `20` | Hard safety cap. |
 | `--iter-delay` | `10` | Seconds to sleep between iterations. Absorbs provider rate-limit / connection-pool hiccups. Set `0` to disable (hammer back-to-back). |
-| `--max-wrapper-failures` | `3` | Abort the loop after N **consecutive** wrapper failures (rc ≠ 0 OR empty output). Fail-fast defensive cap for stale/dropped CLIs. A fully-successful iter resets the counter. Set `0` to disable. |
+| `--max-wrapper-failures` | `3` | Abort the loop after N **consecutive** wrapper failures (rc ≠ 0 OR empty output). Fail-fast defensive cap for stale/dropped CLIs. A fully-successful iter resets the counter. Set `0` to disable. **Auto-defaults to `0` when the implementer OR helper runs `--tier 1` (any backend) and you didn't pass this flag** — see the tier-1 note below `--wrapper-timeout`. |
 | `--wrapper-attempts` | `3` | **Max attempts per wrapper call within one iter** (first try + retries). 5s backoff between attempts. First attempt that succeeds (rc=0 AND non-empty output) wins; only counts as an iter-level failure toward `--max-wrapper-failures` if ALL attempts fail. |
-| `--wrapper-timeout` | `2400` | **Per-attempt timeout** in seconds (40 min). Each wrapper call wrapped in `timeout $WRAPPER_TIMEOUT`; on timeout SIGTERM is sent, wrapper subtree dies, rc=124 captured, triggers retry. Set `0` to disable. Requires GNU `timeout` (Linux native) or `gtimeout` (macOS: `brew install coreutils`). If neither is found, ralph prints a warning and runs without timeout. |
+| `--wrapper-timeout` | `2400` | **Per-attempt timeout** in seconds (40 min). Each wrapper call wrapped in `timeout $WRAPPER_TIMEOUT`; on timeout SIGTERM is sent, wrapper subtree dies, rc=124 captured, triggers retry. Set `0` to disable. Requires GNU `timeout` (Linux native) or `gtimeout` (macOS: `brew install coreutils`). If neither is found, ralph prints a warning and runs without timeout. **Auto-defaults to `0` when the implementer OR helper runs `--tier 1` (any backend) and you didn't pass this flag** — see the tier-1 note below. |
+|  |  | **Tier-1 auto-relax:** every backend's tier 1 is a top-end reasoner at max/xhigh effort (fable, gpt-5.6-sol, gemini-3.1-pro, fugu-ultra, gemma4:31b), and these routinely run past the 2400s timeout on hard tasks (a fugu-ultra impl pass alone is ~55 min). The per-attempt timeout would then keep SIGTERM-ing real progress (rc=124), and those false failures accumulate into a false `--max-wrapper-failures` abort. So when **either role** is `--tier 1` and you haven't set them explicitly, ralph disables BOTH knobs and logs `(auto-relaxed …)` at startup. Tiers 2–5 keep the safety net. Pass either flag explicitly to override the auto-relax (an explicit value always wins). |
 | `--completion-cmd` | none | Auto-stop oracle. Shell cmd run in `$CWD` each iter AFTER the implementer + `--between-iters-cmd`. rc=0 stops the loop (helper is skipped when tests pass). rc≠0: stdout+stderr land in `$CWD/.ralph/_LAST_TEST_RAW.log` for the helper to synthesize into `.ralph/LAST_RUN.md`. Helper is NOT a judge in this mode. Archive copy to `$LOG_DIR/iter-NNN.completion.log`. Mutually exclusive with `--completion-cmd-advisory`. |
 | `--completion-cmd-advisory` | none | Advisory oracle. Same cmd lifecycle as `--completion-cmd` (raw output to `_LAST_TEST_RAW.log`, archived to `iter-NNN.completion.log`), but rc=0 alone does NOT stop the loop. Helper ALWAYS runs and IS the judge — it gates `status: done` on (1) cmd rc=0 this iter, (2) no regression vs prior iters' archived completion logs, (3) no remaining quality issues. Best-of-both: empirical test grounding + helper quality gate. Mutually exclusive with `--completion-cmd`. Cost ≈ 2× helper-runs every iter (helper not skipped on test pass). |
 | `--between-iters-cmd` | none | Shell cmd run in `$CWD` after each implementer call, before the completion check. Failures are logged but do not abort the loop. Output captured to `iter-NNN.between.log`. |
@@ -161,21 +162,21 @@ After the loop exits, report:
 ## Examples
 
 ```bash
-# Default — gpt tiny for both roles; helper is judge
+# Default — gpt tier 3 for both roles; helper is judge
 /ralph-run "Refactor the auth module to use the new API. Done when all auth tests pass."
 
 # Heterogeneous: fast implementer, strong reviewer
 /ralph-run "Fix the failing unit tests in src/auth/." \
-  --backend gpt --tier tiny \
-  --helper-backend claude --helper-tier lite \
+  --backend gpt --tier 3 \
+  --helper-backend claude --helper-tier 2 \
   --between-iters-cmd "bun run lint --fix" \
   --completion-cmd "bun test" \
   --max-iterations 15
 
 # Long prompt from file, telegram-notified background run
 /ralph-run --prompt-file ./task.md \
-  --backend gpt --tier lite \
-  --helper-backend claude --helper-tier heavy \
+  --backend gpt --tier 2 \
+  --helper-backend claude --helper-tier 1 \
   --completion-cmd "bun test && bun run typecheck" \
   --between-iters-cmd "git add -A && git commit -m 'iter' --allow-empty" \
   --detach --notify telegram
@@ -183,14 +184,14 @@ After the loop exits, report:
 # Promise-mode — no test oracle, helper judges completion
 # (helper writes .ralph/COMPLETION.yaml with `status: done` to stop)
 /ralph-run "Write docstrings for every public function in src/." \
-  --backend gemini --tier tiny \
-  --helper-backend claude --helper-tier lite
+  --backend gemini --tier 3 \
+  --helper-backend claude --helper-tier 2
 
 # Advisory mode — best-of-both: tests ground the helper, helper still gates
 # on quality (stops only on rc=0 AND no regression AND no remaining issues)
 /ralph-run "Build the URL shortener spec'd in spec.md." \
-  --backend gpt --tier tiny \
-  --helper-backend claude --helper-tier heavy \
+  --backend gpt --tier 3 \
+  --helper-backend claude --helper-tier 1 \
   --completion-cmd-advisory "bun test && bun run typecheck && bun run e2e" \
   --max-iterations 25
 ```
@@ -292,6 +293,6 @@ The helper always runs, because the sticky note IS the feedback mechanism and (i
 - **`--between-iters-cmd` is non-fatal.** A non-zero rc is logged but never aborts the loop — it's a best-effort hook (lint/format/commit). If you need failures to stop the run, put the critical check in `--completion-cmd`.
 - **Helper is forbidden from editing code.** This is stated emphatically in the review prompt. Agentic models with file-write tools CAN technically violate this — if observed, file a bug.
 - **Helper writes `.ralph/LAST_RUN.md` via its agentic file tools.** If the helper's CLI doesn't actually have file-write tools (rare), the sticky note won't appear and the implementer's STEP 0 will be a no-op next iter.
-- **Resilience: wrapper failure is counted and capped.** A wrapper call counts as "failed" if rc ≠ 0 OR its output file is 0 bytes (silent CLI failures where the wrapper returned 0 but produced nothing). Consecutive failures across implementer + helper are tallied; when the count hits `--max-wrapper-failures` the loop aborts (exit 1). A fully-successful iter (both roles produced non-empty output, or implementer succeeded + completion-cmd passed) resets the counter. When the implementer fails, the rest of the iter (between-iters, completion-cmd, helper) is skipped — there's no useful code to review. Pair with `--iter-delay` (recommended `5`–`15` s) to absorb transient provider hiccups, especially on `oss`/pi where CLI session state and OpenRouter connection pools can go stale under back-to-back invocations.
-- **Review history grows linearly with iter count.** The helper reads every prior `iter-NNN.helper.out` snapshot to detect regression / progression. By iter 20 that's ~19 prior reviews on top of the task prompt and source tree. Tiny-tier helpers may compress poorly under that load on long runs; if you expect more than ~15 iters and care about review quality, pair a tiny implementer with a `lite` or `heavy` helper (`--helper-tier lite`) so the reviewer has the headroom to actually use the trajectory data.
+- **Resilience: wrapper failure is counted and capped.** A wrapper call counts as "failed" if rc ≠ 0 OR its output file is 0 bytes (silent CLI failures where the wrapper returned 0 but produced nothing). Consecutive failures across implementer + helper are tallied; when the count hits `--max-wrapper-failures` the loop aborts (exit 1). A fully-successful iter (both roles produced non-empty output, or implementer succeeded + completion-cmd passed) resets the counter. **Tier-1 caveat:** a tier-1 reasoner (any backend) can legitimately exceed the 2400s per-attempt timeout on a hard task, and each such rc=124 counts as a failure — three in a row would falsely abort a run that's actually progressing. To prevent that, ralph auto-disables both `--wrapper-timeout` and `--max-wrapper-failures` when the implementer OR helper is `--tier 1` and you didn't set them explicitly (see the flags table). The tradeoff: a genuinely wedged tier-1 run rides to `--max-iterations` instead of aborting early — cap it there, or pass explicit values to restore fail-fast. When the implementer fails, the rest of the iter (between-iters, completion-cmd, helper) is skipped — there's no useful code to review. Pair with `--iter-delay` (recommended `5`–`15` s) to absorb transient provider hiccups, especially on `oss`/pi where CLI session state and OpenRouter connection pools can go stale under back-to-back invocations.
+- **Review history grows linearly with iter count.** The helper reads every prior `iter-NNN.helper.out` snapshot to detect regression / progression. By iter 20 that's ~19 prior reviews on top of the task prompt and source tree. Small-tier helpers (tier 3 and below) may compress poorly under that load on long runs; if you expect more than ~15 iters and care about review quality, pair a tier-3 implementer with a stronger helper (`--helper-tier 2` or `--helper-tier 1`) so the reviewer has the headroom to actually use the trajectory data.
 - **Snapshot decoupled from wrapper success.** The post-helper snapshot of `.ralph/LAST_RUN.md` to `iter-NNN.helper.out` runs independently of `wrapper_ok` — agentic helpers can write the review via their Write tool then exit with empty stdout (which `wrapper_ok` flags as failure). Filesystem state is the truth: if `LAST_RUN.md` is non-empty AND newer than this iter's sentinel, the snapshot fires regardless of stdout. Iters where `LAST_RUN.md` was not touched leave the wrapper's chat-style stdout in `iter-NNN.helper.out`, signaling "no review this iter" honestly to future readers.

@@ -58,7 +58,7 @@ Only the wrappers for backends you actually pass via `--backend` / `--helper-bac
 For every model call the runner executes, with the working directory set to the target repo (`--cwd`):
 
 ```
-run-<backend> <prompt-file> <output-file> --tier <heavy|lite|tiny>
+run-<backend> <prompt-file> <output-file> --tier <1|2|3|4|5>
 ```
 
 | Input | Meaning |
@@ -66,10 +66,12 @@ run-<backend> <prompt-file> <output-file> --tier <heavy|lite|tiny>
 | working directory | the target repo; the model's file edits happen here |
 | `<prompt-file>` | absolute path to the prompt (`prompt.md` for the implementer, `review_prompt.md` for the helper); read-only, constant across iterations |
 | `<output-file>` | absolute path the wrapper must write the model's final response to (`iter-NNN.impl.out` / `iter-NNN.helper.out` in the run's log dir) |
-| `--tier` | abstract size class; the wrapper maps it to a concrete model id |
+| `--tier` | capability tier, `1` (strongest) through `5` (smallest); the wrapper maps it to a concrete model id |
 | environment | inherited from the runner; reference wrappers also source `~/.claude/models.env` for model ids |
 
 The runner wraps each call in GNU `timeout` when `--wrapper-timeout` is active, so a hung wrapper receives SIGTERM and surfaces as exit 124.
+
+**Tier-1 auto-relax:** when either role runs `--tier 1` and you didn't pass `--wrapper-timeout` / `--max-wrapper-failures` explicitly, both auto-default to `0` (disabled) — every backend's tier 1 is a top-end reasoner that routinely runs past the default per-attempt timeout on hard tasks, so the timeout would keep SIGTERM-ing real progress and the resulting false failures would accumulate into a false abort. Tiers 2–5 keep the safety net; an explicit value always wins.
 
 ### Output — what the runner expects back
 
@@ -89,15 +91,15 @@ This contract implies two hard requirements for whatever CLI the wrapper drives:
 
 ### Tier resolution and models.env
 
-The reference wrappers source `~/.claude/models.env`, a file of conditional assignments (`VAR="${VAR:-default}"`) so anything already in the environment wins. Tier resolution ladder, highest first: `--tier` flag, then a backend-specific env override (`CLAUDE_TIER`, `GPT_TIER`, `GEMINI_TIER`, `OSS_TIER`, `OSS_LOCAL_TIER`), then `DEFAULT_TIER`, then `heavy`.
+The reference wrappers source `~/.claude/models.env`, a file of conditional assignments (`VAR="${VAR:-default}"`) so anything already in the environment wins. Tiers form a per-family capability ladder: `1` (strongest, most expensive) through `5` (smallest, cheapest). Tier resolution ladder, highest first: `--tier` flag, then a backend-specific env override (`CLAUDE_TIER`, `GPT_TIER`, `GEMINI_TIER`, `OSS_TIER`, `OSS_LOCAL_TIER`, each holding `1`–`5`), then `DEFAULT_TIER`, then `1`.
 
-The resolved tier selects a model id from a variable named `<BACKEND>_<TIER>_MODEL` — backend uppercased, dashes to underscores: `CLAUDE_HEAVY_MODEL`, `GPT_TINY_MODEL`, `GEMINI_LITE_MODEL`, `OSS_HEAVY_MODEL`, `OSS_LOCAL_TINY_MODEL`, and so on. Wrappers fail loudly if the selected variable is unset rather than silently substituting a default. The runner itself reads the same variables (when `models.env` exists) only to log which concrete model each role resolved to.
+The resolved tier selects a model id from a variable named `<BACKEND>_TIER<N>_MODEL` — backend uppercased, dashes to underscores: `CLAUDE_TIER1_MODEL`, `GPT_TIER3_MODEL`, `GEMINI_TIER2_MODEL`, `OSS_TIER1_MODEL`, `OSS_LOCAL_TIER3_MODEL`, and so on. Wrappers fail loudly if the selected variable is unset rather than silently substituting a default. The runner itself reads the same variables (when `models.env` exists) only to log which concrete model each role resolved to.
 
 ### What each reference wrapper does
 
 These are descriptions of the private reference implementations — enough to rebuild equivalents for your own environment.
 
-**run-claude** — drives the `claude` CLI in print mode (`-p`) with `--dangerously-skip-permissions`, the tier's model pinned via `--model`, optional per-tier reasoning effort (`CLAUDE_<TIER>_EFFORT`, default `max`), and `--output-format text` with stdout redirected to the output file. It unsets `ANTHROPIC_API_KEY` (and `CLAUDECODE`) before invoking so the CLI authenticates through its own OAuth session — an inherited key from a parent Claude Code session would otherwise override OAuth and fail when stale.
+**run-claude** — drives the `claude` CLI in print mode (`-p`) with `--dangerously-skip-permissions`, the tier's model pinned via `--model`, optional per-tier reasoning effort (`CLAUDE_TIER<N>_EFFORT`, default `max`), and `--output-format text` with stdout redirected to the output file. It unsets `ANTHROPIC_API_KEY` (and `CLAUDECODE`) before invoking so the CLI authenticates through its own OAuth session — an inherited key from a parent Claude Code session would otherwise override OAuth and fail when stale.
 
 **run-gpt** — drives `codex exec` with `--dangerously-bypass-approvals-and-sandbox` (the single official flag for fully unattended runs — combining `--sandbox` with `--full-auto` silently clamps back to workspace-write) and `--skip-git-repo-check`. Reasoning effort is set via a config override (`GPT_REASONING_EFFORT`, default `xhigh`). The prompt is fed on stdin; codex writes the response to the output file itself via `-o`, so the wrapper discards stdout (progress chatter).
 
@@ -114,15 +116,15 @@ These are descriptions of the private reference implementations — enough to re
 ## Usage
 
 ```bash
-# Default — gpt tiny for both roles; helper judges completion
+# Default — gpt tier 3 for both roles; helper judges completion
 bash ~/.claude/skills/ralph-run/scripts/ralph-run.sh \
   "Refactor the auth module to use the new API. Done when all auth tests pass."
 
 # Fast implementer, strong reviewer, test oracle with quality gate
 bash ~/.claude/skills/ralph-run/scripts/ralph-run.sh \
   "Build the URL shortener spec'd in spec.md." \
-  --backend gpt --tier tiny \
-  --helper-backend claude --helper-tier heavy \
+  --backend gpt --tier 3 \
+  --helper-backend claude --helper-tier 1 \
   --completion-cmd-advisory "bun test && bun run typecheck" \
   --max-iterations 25
 ```
